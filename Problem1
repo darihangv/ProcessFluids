@@ -1,0 +1,172 @@
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.integrate import solve_ivp
+
+# data
+p1 = 500e3      # Pa
+T1 = 300        # K
+D = 0.05        # m
+f = 0.02        # Darcy friction factor
+R = 287
+k = 1.4
+A = np.pi * D**2 / 4
+cp = k * R / (k - 1)
+rho1 = p1 / (R * T1)
+
+# equations
+def temperature(v, v1):
+    return T1 + (v1**2 - v**2) / (2 * cp) # T as a function of velocity
+def mach(v, v1):
+    T = temperature(v, v1)
+    return v / np.sqrt(k * R * T) # Mach number
+def dxdv(v, x, v1):
+    M = mach(v, v1)
+    return 2 * D * (1 - M**2) / (f * k * v * M**2) # 
+def fanno_fLD(M): # f*Lmax/D
+    a = (1 - M**2) / (k * M**2)
+    b = (k + 1) / (2 * k) * np.log((k + 1) * M**2 / (2 + (k - 1) * M**2))
+    return a + b
+def solve(mdot):
+    v1 = mdot / (rho1 * A) # inlet velocity
+    vstar = np.sqrt((2 * k * R * T1 + (k - 1) * v1**2) / (k + 1)) # critical velocity (M = 1)
+    # integrate from v1 to vstar
+    v = np.linspace(v1, vstar, 400)
+    sol = solve_ivp(dxdv, [v1, vstar], [0], t_eval=v, args=(v1,), rtol=1e-10, atol=1e-10)
+    x = sol.y[0]
+    T = temperature(v, v1)
+    rho = mdot / (A * v)
+    p = rho * R * T
+    M = mach(v, v1)
+    return x, p, T, rho, v, M
+def critical(mdot, M1):  # critical (M = 1) values from the energy relation, continuity and ideal gas
+    Tstar = T1 * (2 + (k - 1) * M1**2) / (k + 1)
+    vstar = np.sqrt(k * R * Tstar)
+    rhostar = mdot / (A * vstar)
+    pstar = rhostar * R * Tstar
+    return pstar, Tstar, rhostar, vstar
+
+# base case
+x, p, T, rho, v, M = solve(0.2)
+print("Base case mdot = 0.2 kg/s")
+print("M1 =", M[0])
+print("Lmax numerical =", x[-1], "m")
+print("Lmax Fanno     =", fanno_fLD(M[0]) * D / f, "m")
+print()
+print("Critical conditions, base case")
+print("                 from ODE (last point)   from critical()")
+pc, Tc, rc, vc = critical(0.2, M[0])
+print("p* [kPa]        ", round(p[-1] / 1000, 3), "                ", round(pc / 1000, 3))
+print("T* [K]          ", round(T[-1], 3), "               ", round(Tc, 3))
+print("rho* [kg/m3]    ", round(rho[-1], 4), "               ", round(rc, 4))
+print("v* [m/s]        ", round(v[-1], 3), "              ", round(vc, 3))
+
+plt.figure(figsize=(14, 3))
+plt.subplot(1, 5, 1); plt.plot(x, p / 1000); plt.xlabel("x [m]"); plt.ylabel("p [kPa]")
+plt.subplot(1, 5, 2); plt.plot(x, T); plt.xlabel("x [m]"); plt.ylabel("T [K]")
+plt.subplot(1, 5, 3); plt.plot(x, rho); plt.xlabel("x [m]"); plt.ylabel("rho [kg/m3]")
+plt.subplot(1, 5, 4); plt.plot(x, v); plt.xlabel("x [m]"); plt.ylabel("v [m/s]")
+plt.subplot(1, 5, 5); plt.plot(x, M); plt.xlabel("x [m]"); plt.ylabel("M")
+plt.tight_layout()
+
+# (d)
+mdot_choke = rho1 * A * np.sqrt(k * R * T1)      # choked flow, M1 = 1 at the inlet
+print()
+print("Choking mass flow rate =", mdot_choke, "kg/s")
+mdots = np.linspace(0.05, mdot_choke, 40)
+M1_list = []
+fLD_list = []
+Lmax_list = []
+print()
+print("(d) Lmax vs mass flow rate (Fanno)")
+print("mdot [kg/s]   M1       f*Lmax/D     Lmax [m]     p* [kPa]   T* [K]   rho* [kg/m3]   v* [m/s]")
+for mdot in mdots:
+    v1 = mdot / (rho1 * A)
+    M1 = v1 / np.sqrt(k * R * T1)
+    fLD = fanno_fLD(M1)          # friction parameter f*Lmax/D
+    Lmax = fLD * D / f
+    M1_list.append(M1)
+    fLD_list.append(fLD)
+    Lmax_list.append(Lmax)
+    pstar, Tstar, rhostar, vstar = critical(mdot, M1)
+    print(round(mdot, 3), "      ", round(M1, 4), "   ", round(fLD, 4), "     ", round(Lmax, 3), "     ", round(pstar / 1000, 2), "    ", round(Tstar, 2), "    ", round(rhostar, 4), "      ", round(vstar, 2))
+
+plt.figure()
+plt.semilogy(mdots, Lmax_list)
+plt.xlabel("mdot [kg/s]")
+plt.ylabel("Lmax [m]")
+plt.figure()
+plt.semilogy(M1_list, fLD_list)
+plt.xlabel("inlet Mach number M1")
+plt.ylabel("f*Lmax/D")
+
+# (e)
+mdots_e = mdots[:-1]     # drop the choking point itself (no pipe length, dp = 0)
+error_list = []
+print()
+print("(e) constant density error at Lmax")
+print("mdot [kg/s]   p2 [kPa]   dp true [kPa]   dp const rho [kPa]   error [%]")
+for mdot in mdots_e:
+    x, p, T, rho, v, M = solve(mdot)
+    Lmax = x[-1]
+    p2 = p[-1]
+    dp_true = p1 - p2
+    dp_inc = f * (Lmax / D) * mdot**2 / (2 * rho1 * A**2)
+    error = 100 * abs(dp_inc - dp_true) / dp_true
+    error_list.append(error)
+    print(round(mdot, 3), "      ", round(p2 / 1000, 2), "    ", round(dp_true / 1000, 2), "        ", round(dp_inc / 1000, 2), "            ", round(error, 2))
+
+plt.figure()
+plt.plot(mdots_e, error_list)
+plt.xlabel("mdot [kg/s]")
+plt.ylabel("dp error [%]")
+
+# (e2) constant density error for different mass flow rates AND different pipe lengths
+def pressure_at_L(mdot, L):
+    # integrate E5 from the inlet until x = L, then get p at that point
+    v1 = mdot / (rho1 * A)
+    vstar = np.sqrt((2 * k * R * T1 + (k - 1) * v1**2) / (k + 1))
+    def reach_L(v, x, v1):
+        return x[0] - L
+    reach_L.terminal = True
+    sol = solve_ivp(dxdv, [v1, vstar], [0], events=reach_L, args=(v1,), rtol=1e-10, atol=1e-10)
+    if len(sol.t_events[0]) == 0:
+        return None                      # pipe longer than Lmax -> choked
+    v = sol.t_events[0][0]
+    T = temperature(v, v1)
+    rho = mdot / (A * v)
+    return rho * R * T
+
+mdots_f = [0.05, 0.2, 0.5, 1.0, 2.0, 3.0]      # kg/s
+lengths = [0.1, 1, 10, 100, 1000]               # m
+err = np.full((len(mdots_f), len(lengths)), np.nan)
+dpr = np.full((len(mdots_f), len(lengths)), np.nan)
+for i, mdot in enumerate(mdots_f):
+    for j, L in enumerate(lengths):
+        pL = pressure_at_L(mdot, L)
+        if pL is None:
+            continue                         # leave as nan (choked)
+        dp_true = p1 - pL
+        dp_inc = f * (L / D) * mdot**2 / (2 * rho1 * A**2)
+        err[i, j] = 100 * abs(dp_inc - dp_true) / dp_true
+        dpr[i, j] = 100 * dp_true / p1
+
+print()
+print("(e2) constant density error [%] for different mdot and pipe length")
+print("mdot [kg/s]   M1   | " + "  ".join(f"L={L:>6} m" for L in lengths))
+for i, mdot in enumerate(mdots_f):
+    M1 = mdot / (rho1 * A * np.sqrt(k * R * T1))
+    print(f"{mdot:8.2f}   {M1:6.3f} | " + "  ".join("     choked" if np.isnan(e) else f"{e:10.2f}" for e in err[i]))
+print()
+print("true pressure drop as % of p1")
+for i, mdot in enumerate(mdots_f):
+    print(f"{mdot:8.2f}          | " + "  ".join("     choked" if np.isnan(e) else f"{e:10.2f}" for e in dpr[i]))
+
+plt.figure()
+for i, mdot in enumerate(mdots_f):
+    plt.semilogx(lengths, err[i], "o-", label=f"mdot = {mdot} kg/s")
+plt.xlabel("pipe length L [m]")
+plt.ylabel("dp error [%]")
+plt.legend()
+plt.grid(True)
+
+plt.show()
