@@ -1,0 +1,208 @@
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from scipy.optimize import curve_fit
+from scipy.integrate import solve_ivp
+
+# Base case system: 1 mm glass bead in water at 25 C
+d = 1e-3            # particle diameter [m]
+rho_p = 2500.0      # glass density [kg/m3]  (soda-lime glass ~2400-2600)
+rho_f = 997.0       # water density at 25 C [kg/m3]
+mu = 0.890e-3       # water viscosity at 25 C [Pa s]
+g = 9.81
+
+# (a) - DRAG COEFFICIENT MODEL  Cd = f(Re)
+# 24/Re built in, so Cd -> 24/Re as Re -> 0 by construction.
+print("=" * 60); print("PART (a): drag coefficient model"); print("=" * 60)
+data = pd.read_csv("sphere_drag_reference_data.csv") #Please ensure this CSV file is in the same directory as this script.
+Re_data = data["Re"].values
+Cd_data = data["Cd"].values
+
+def Cd_own(Re, A, B, C):
+    # 24/Re  : Stokes law (viscous drag)
+    # A*Re^B : growing inertial correction to the Stokes term
+    # C      : constant plateau at high Re
+    return 24.0/Re*(1 + A*Re**B) + C
+def ln_own(Re, A, B, C):
+    return np.log(Cd_own(Re, A, B, C))
+params, cov = curve_fit(ln_own, Re_data, np.log(Cd_data), p0=[0.15, 0.7, 0.4])
+A, B, C = params
+print("fitted parameters: A = %.4f, B = %.4f, C = %.4f" % (A, B, C))
+
+# accuracy against the supplied data: mean and max percentage error
+def stats(Cd_pred):
+    e = 100*np.abs(Cd_pred - Cd_data)/Cd_data
+    return e.mean(), e.max()
+m, mx = stats(Cd_own(Re_data, *params))
+print("own model vs reference data: mean error %.2f %%, max error %.2f %%" % (m, mx))
+e_own = 100*np.abs(Cd_own(Re_data, *params) - Cd_data)/Cd_data
+print("largest own-model error is at Re = %.3g" % Re_data[np.argmax(e_own)])
+
+# low Re check: Cd*Re/24 should go to 1 (Stokes limit)
+for R in [1e-6, 1e-4, 1e-2, 1e-1, 1]:
+    print("Re = %g   Cd*Re/24 = %.6f" % (R, Cd_own(R, *params)*R/24))
+Re_plot = np.logspace(-2, 5, 400)
+
+# Figure (a1): fit vs data and Stokes line
+plt.figure()
+plt.loglog(Re_data, Cd_data, "ko", label="reference data")
+plt.loglog(Re_plot, Cd_own(Re_plot, *params), "r-", label="own model")
+plt.loglog(Re_plot, 24/Re_plot, "b--", label="Stokes 24/Re")
+plt.xlabel("Re [-]"); plt.ylabel("C_D [-]"); plt.legend()
+plt.savefig("fig_a_fit.png", dpi=200)
+
+# Figure (a2): parity plot
+plt.figure()
+plt.loglog(Cd_data, Cd_own(Re_data, *params), "ko")
+plt.loglog([0.1, 3e3], [0.1, 3e3], "r-")
+plt.xlabel("C_D reference [-]"); plt.ylabel("C_D own model [-]")
+plt.savefig("fig_a_parity.png", dpi=200)
+
+# Figure (a3): Cd*Re/24 shows how much correction the Stokes term needs
+plt.figure()
+plt.semilogx(Re_data, Cd_data*Re_data/24, "ko", label="data")
+plt.semilogx(Re_plot, Cd_own(Re_plot, *params)*Re_plot/24, "r-", label="own model")
+plt.axhline(1, color="b", ls="--", label="Stokes")
+plt.xlabel("Re [-]"); plt.ylabel("C_D Re / 24 [-]"); plt.yscale("log"); plt.legend()
+plt.savefig("fig_a_CdRe24.png", dpi=200)
+
+# drag function
+def own(Re):
+    return Cd_own(max(Re, 1e-8), *params)   
+
+# (b) - EQUATION OF MOTION (transient solution)
+# dV/dt = (1 - rho_f/rho_p) g - 0.75 Cd rho_f /(rho_p d) V|V|
+print("\n" + "=" * 60); print("PART (b): transient motion of the particle"); print("=" * 60)
+def dVdt(t, V, d, rho_p, rho_f, mu):
+    Re = rho_f*abs(V[0])*d/mu
+    Cd = own(Re)
+    return [(1 - rho_f/rho_p)*g - 0.75*Cd*rho_f/(rho_p*d)*V[0]*abs(V[0])]
+def stop_when_steady(t, V, d, rho_p, rho_f, mu):
+    # event: becomes zero when dV/dt has dropped to 1e-6 x the initial acceleration
+    a0 = (1 - rho_f/rho_p)*g
+    return dVdt(t, V, d, rho_p, rho_f, mu)[0] - 1e-6*a0
+stop_when_steady.terminal = True        # stop the integration at this event
+stop_when_steady.direction = -1         # only when dV/dt is decreasing through the value
+def run_ode(d, rho_p, rho_f, mu, n=4000, t_limit=1e4):
+    # integrate from rest until dV/dt ~ 0 (velocity no longer changing)
+    sol = solve_ivp(dVdt, [0, t_limit], [0.0], events=stop_when_steady, dense_output=True,
+                    args=(d, rho_p, rho_f, mu), rtol=1e-8, atol=1e-12)
+    if sol.status != 1:
+        print("warning: dV/dt did not reach ~0 within t_limit")
+    t = np.linspace(0, sol.t[-1], n)
+    return t, sol.sol(t)[0]
+t, V = run_ode(d, rho_p, rho_f, mu)
+Re_t = rho_f*V*d/mu
+Vt_ode = V[-1]
+a_end = dVdt(t[-1], [Vt_ode], d, rho_p, rho_f, mu)[0]
+print("Integration stopped at t = %.3f s when dV/dt = %.2e m/s2" % (t[-1], a_end))
+print("Terminal velocity Vt (ODE) = %.5f m/s, terminal Re = %.1f" % (Vt_ode, Re_t[-1]))
+
+# Figure (b): velocity and Reynolds number vs time
+fig, ax = plt.subplots(1, 2, figsize=(10, 4))
+ax[0].plot(t, V, label="V(t)")
+ax[0].axhline(Vt_ode, color="r", ls=":", label="terminal velocity"); ax[0].legend()
+ax[0].set_xlabel("t [s]"); ax[0].set_ylabel("V [m/s]")
+ax[1].plot(t, Re_t); ax[1].set_xlabel("t [s]"); ax[1].set_ylabel("Re [-]")
+plt.savefig("fig_b_transient.png", dpi=200)
+
+# (c) - TERMINAL VELOCITY FROM THE STEADY FORCE BALANCE (verification)
+# Newton-Raphson using ANALYTICAL derivative f'(Vt)
+#        f(Vt)  = (1 - rho_f/rho_p) g - K Cd Vt^2,        K = 3 rho_f /(4 rho_p d)
+#        f'(Vt) = -K [ -24/k + 24 A (B-1) k^(B-1) Vt^B + 2 Cd Vt ]
+print("\n" + "=" * 60); print("PART (c): steady force balance and verification"); print("=" * 60)
+def Vt_balance(d, rho_p, rho_f, mu, tol=1e-12, max_iter=100):
+    # Newton-Raphson on f(Vt) = 0 :  Vt_new = Vt - f(Vt)/f'(Vt)   (own drag model)
+    K = 3*rho_f/(4*rho_p*d)              # 3 rho_f / (4 rho_p d)
+    k = rho_f*d/mu                       # Re = k*Vt
+    def f(Vt):
+        Cd = Cd_own(k*Vt, A, B, C)
+        return (1 - rho_f/rho_p)*g - K*Cd*Vt**2
+    def dfdV(Vt):                        # analytical derivative
+        Cd = Cd_own(k*Vt, A, B, C)
+        return -K*(-24/k + 24*A*(B - 1)*k**(B - 1)*Vt**B + 2*Cd*Vt)
+    Vt = 1.0                             # fixed starting guess [m/s]
+
+    for i in range(max_iter):
+        Vt_new = Vt - f(Vt)/dfdV(Vt)
+        if Vt_new <= 0:                  # keep the velocity positive
+            Vt_new = Vt/2
+        if abs(Vt_new - Vt)/Vt_new < tol:    # converged
+            return Vt_new
+        Vt = Vt_new
+    raise RuntimeError("Newton-Raphson did not converge")
+
+Vt_bal = Vt_balance(d, rho_p, rho_f, mu)
+eps_check = 100*abs(Vt_ode - Vt_bal)/Vt_bal
+print("Vt (ODE) = %.5f m/s, Vt (force balance) = %.5f m/s, agreement eps = %.4f %%"
+      % (Vt_ode, Vt_bal, eps_check))
+
+d_list = np.logspace(-6, -2.5, 60)
+Vown = np.array([Vt_balance(dd, rho_p, rho_f, mu) for dd in d_list])
+
+# (d) - STOKES' LAW COMPARISON
+# Vt_Stokes = (rho_p - rho_f) g d^2 / (18 mu)
+print("\n" + "=" * 60); print("PART (d): Stokes' law"); print("=" * 60)
+def Vt_stokes(d, rho_p, rho_f, mu):
+    return (rho_p - rho_f)*g*d**2/(18*mu)
+Vs_list = np.array([Vt_stokes(dd, rho_p, rho_f, mu) for dd in d_list])
+eps = 100*np.abs(Vs_list - Vown)/Vown            # eps_Vt from the coursework
+Re_term = rho_f*Vown*d_list/mu
+i5 = np.argmax(eps > 5)                           # first diameter where error > 5 %
+print("Stokes error exceeds 5 %% at d = %.3e m, Re_t = %.3f" % (d_list[i5], Re_term[i5]))
+print("For the 1 mm base case Stokes error = %.0f %%"
+      % (100*abs(Vt_stokes(d, rho_p, rho_f, mu) - Vt_bal)/Vt_bal))
+
+# table: full model vs Stokes for selected diameters
+print("\n  d_p [mm]   Vt model [m/s]   Vt Stokes [m/s]   eps_Vt [%]   Re_t [-]")
+for dd in [1e-5, 3e-5, 6e-5, 1e-4, 3e-4, 1e-3]:
+    Vm = Vt_balance(dd, rho_p, rho_f, mu)
+    Vs = Vt_stokes(dd, rho_p, rho_f, mu)
+    print("%9.2f %16.5f %17.5f %12.1f %10.3f"
+          % (dd*1e3, Vm, Vs, 100*abs(Vs - Vm)/Vm, rho_f*Vm*dd/mu))
+
+# Figure (d): Stokes error vs terminal Reynolds number
+plt.figure()
+plt.loglog(Re_term, eps, "k-"); plt.axhline(5, color="r", ls="--")
+plt.xlabel("terminal Re (own model) [-]"); plt.ylabel("eps_Vt [%]")
+plt.savefig("fig_d_stokes_error.png", dpi=200)
+
+# (e) - EFFECT OF DIAMETER AND DENSITY RATIO
+# density: rho_p = r * rho_f with r = 1.1, 2.5, 8.
+# Diameters 10 um to 3 mm (0.01 <= Re <= 1e5)
+print("\n" + "=" * 60); print("PART (e): diameter and density ratio study"); print("=" * 60)
+def t_approach(t, V, Vt, frac=0.99):
+    # time at which V first reaches frac*Vt (V increases monotonically)
+    return np.interp(frac*Vt, V, t)
+d_list2 = [1e-5, 1e-4, 5e-4, 1e-3, 3e-3]
+ratio_list = [1.1, 2.5, 8.0]                  # rho_p / rho_f
+print(" d [m]   rho_p/rho_f   Vt [m/s]   Re_t     t99 [s]")
+res_V = {}; res_t = {}
+for r in ratio_list:
+    for dd in d_list2:
+        rp = r*rho_f
+        tt, VV = run_ode(dd, rp, rho_f, mu)
+        Vt = Vt_balance(dd, rp, rho_f, mu)
+        t99 = t_approach(tt, VV, Vt)
+        res_V[(r, dd)] = Vt; res_t[(r, dd)] = t99
+        print("%8.1e %8.1f %12.5f %9.2f %10.5f" % (dd, r, Vt, rho_f*Vt*dd/mu, t99))
+
+# Figure (e1): Vt and t99 vs diameter for each density ratio
+fig, ax = plt.subplots(1, 2, figsize=(10, 4))
+for r in ratio_list:
+    ax[0].loglog(d_list2, [res_V[(r, dd)] for dd in d_list2], "o-", label="rho_p/rho_f = %.1f" % r)
+    ax[1].loglog(d_list2, [res_t[(r, dd)] for dd in d_list2], "o-", label="rho_p/rho_f = %.1f" % r)
+ax[0].set_xlabel("d_p [m]"); ax[0].set_ylabel("V_t [m/s]"); ax[0].legend()
+ax[1].set_xlabel("d_p [m]"); ax[1].set_ylabel("t_99 [s]")
+plt.savefig("fig_e_study.png", dpi=200)
+
+# Figure (e2): velocity vs time for different diameters (rho_p/rho_f = 2.5)
+plt.figure()
+for dd in d_list2:
+    tt, VV = run_ode(dd, 2.5*rho_f, rho_f, mu)
+    plt.semilogx(tt[1:], VV[1:], label="d = %.0e m" % dd)
+plt.xlabel("t [s]"); plt.ylabel("V [m/s]"); plt.legend()
+plt.title("Effect of particle diameter (rho_p/rho_f = 2.5)")
+plt.savefig("fig_e_V_vs_t_diameter.png", dpi=200)
+
+plt.show()      # shows all figures on screen
